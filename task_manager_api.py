@@ -200,6 +200,13 @@ class TaskUpdate(BaseModel):
     due_date: Optional[datetime] = None
     project_id: Optional[int] = None
 
+    @field_validator("title", "status", "priority")
+    @classmethod
+    def reject_null(cls, value: str | TaskStatus | TaskPriority | None) -> str | TaskStatus | TaskPriority:
+        if value is None:
+            raise ValueError("O campo não pode ser nulo.")
+        return value
+
 
 class TaskResponse(TaskBase):
     id: int
@@ -623,6 +630,13 @@ def run_integration_tests():
     assert res_patch.json()["status"] == "concluida"
     invalid_title = client.patch(f"/api/v1/tasks/{task_id}", json={"title": "  x  "}, headers=headers)
     assert invalid_title.status_code == 422
+    for field in ("title", "status", "priority"):
+        invalid = client.patch(f"/api/v1/tasks/{task_id}", json={field: None}, headers=headers)
+        assert invalid.status_code == 422
+        assert invalid.json()["detail"][0]["loc"] == ["body", field]
+    assert client.patch(
+        f"/api/v1/tasks/{task_id}", json={"assignee": None}, headers=headers
+    ).json()["assignee"] is None
     print("[OK] 6. Tarefa atualizada para 'concluida'.")
 
     # 7. Exclusão em cascata do Projeto
