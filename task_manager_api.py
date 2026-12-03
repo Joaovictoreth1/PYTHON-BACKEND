@@ -19,12 +19,12 @@ import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Dict, Generator, List, Optional
+from typing import Annotated, Dict, Generator, List, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from sqlalchemy import (
     Column,
     DateTime,
@@ -153,14 +153,13 @@ Base.metadata.create_all(bind=engine)
 # 3. SCHEMAS PYDANTIC v2 (VALIDAÇÃO E SERIALIZAÇÃO)
 # ==============================================================================
 
-class ProjectCreate(BaseModel):
-    name: str = Field(..., min_length=3, max_length=120, description="Nome único do projeto")
-    description: Optional[str] = Field(None, max_length=1000, description="Descrição do escopo")
+ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=120)]
+TaskTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=150)]
 
-    @field_validator("name")
-    @classmethod
-    def clean_name(cls, v: str) -> str:
-        return v.strip()
+
+class ProjectCreate(BaseModel):
+    name: ProjectName = Field(description="Nome único do projeto")
+    description: Optional[str] = Field(None, max_length=1000, description="Descrição do escopo")
 
 
 class ProjectResponse(BaseModel):
@@ -174,7 +173,7 @@ class ProjectResponse(BaseModel):
 
 
 class TaskBase(BaseModel):
-    title: str = Field(..., min_length=3, max_length=150, description="Título da tarefa")
+    title: TaskTitle = Field(description="Título da tarefa")
     description: Optional[str] = Field(None, max_length=2000, description="Detalhes técnicos")
     status: TaskStatus = Field(default=TaskStatus.PENDENTE)
     priority: TaskPriority = Field(default=TaskPriority.MEDIA)
@@ -182,7 +181,7 @@ class TaskBase(BaseModel):
     due_date: Optional[datetime] = Field(None, description="Prazo final em formato ISO 8601")
     project_id: Optional[int] = Field(None, description="ID do projeto associado")
 
-    @field_validator("title", "assignee")
+    @field_validator("assignee")
     @classmethod
     def strip_whitespace(cls, v: Optional[str]) -> Optional[str]:
         return v.strip() if isinstance(v, str) else v
@@ -193,7 +192,7 @@ class TaskCreate(TaskBase):
 
 
 class TaskUpdate(BaseModel):
-    title: Optional[str] = Field(None, min_length=3, max_length=150)
+    title: Optional[TaskTitle] = None
     description: Optional[str] = Field(None, max_length=2000)
     status: Optional[TaskStatus] = None
     priority: Optional[TaskPriority] = None
@@ -590,6 +589,7 @@ def run_integration_tests():
     )
     assert res_proj.status_code == 201
     project_id = res_proj.json()["id"]
+    assert client.post("/api/v1/projects", json={"name": "  x  "}, headers=headers).status_code == 422
     print(f"[OK] 3. Projeto criado (ID: {project_id} | Nome: '{proj_name}')")
 
     # 4. Criação de Tarefa associada ao Projeto
@@ -605,6 +605,7 @@ def run_integration_tests():
     )
     assert res_task.status_code == 201
     task_id = res_task.json()["id"]
+    assert client.post("/api/v1/tasks", json={"title": "   "}, headers=headers).status_code == 422
     print(f"[OK] 4. Tarefa criada no projeto (ID: {task_id})")
 
     # 5. Endpoint de Métricas
@@ -620,6 +621,8 @@ def run_integration_tests():
     )
     assert res_patch.status_code == 200
     assert res_patch.json()["status"] == "concluida"
+    invalid_title = client.patch(f"/api/v1/tasks/{task_id}", json={"title": "  x  "}, headers=headers)
+    assert invalid_title.status_code == 422
     print("[OK] 6. Tarefa atualizada para 'concluida'.")
 
     # 7. Exclusão em cascata do Projeto
