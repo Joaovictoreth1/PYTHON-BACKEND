@@ -426,16 +426,30 @@ def create_project(project_in: ProjectCreate, db: Session = Depends(get_db)):
     dependencies=[Depends(verify_api_key)],
 )
 def list_projects(db: Session = Depends(get_db)):
-    projects = db.query(ProjectModel).order_by(ProjectModel.created_at.desc()).all()
+    task_counts = (
+        db.query(
+            TaskModel.project_id,
+            func.count(TaskModel.id).label("total"),
+        )
+        .filter(TaskModel.project_id.isnot(None))
+        .group_by(TaskModel.project_id)
+        .subquery()
+    )
+    projects = (
+        db.query(ProjectModel, func.coalesce(task_counts.c.total, 0))
+        .outerjoin(task_counts, task_counts.c.project_id == ProjectModel.id)
+        .order_by(ProjectModel.created_at.desc(), ProjectModel.id.desc())
+        .all()
+    )
     return [
         ProjectResponse(
             id=p.id,
             name=p.name,
             description=p.description,
             created_at=p.created_at,
-            task_count=len(p.tasks),
+            task_count=task_count,
         )
-        for p in projects
+        for p, task_count in projects
     ]
 
 
@@ -601,6 +615,9 @@ def run_integration_tests():
     assert res_proj.status_code == 201
     project_id = res_proj.json()["id"]
     assert client.post("/api/v1/projects", json={"name": "  x  "}, headers=headers).status_code == 422
+    before = client.get("/api/v1/projects", headers=headers)
+    assert before.status_code == 200
+    assert next(p for p in before.json() if p["id"] == project_id)["task_count"] == 0
     print(f"[OK] 3. Projeto criado (ID: {project_id} | Nome: '{proj_name}')")
 
     # 4. Criação de Tarefa associada ao Projeto
@@ -617,6 +634,9 @@ def run_integration_tests():
     assert res_task.status_code == 201
     task_id = res_task.json()["id"]
     assert client.post("/api/v1/tasks", json={"title": "   "}, headers=headers).status_code == 422
+    after = client.get("/api/v1/projects", headers=headers)
+    assert after.status_code == 200
+    assert next(p for p in after.json() if p["id"] == project_id)["task_count"] == 1
     print(f"[OK] 4. Tarefa criada no projeto (ID: {task_id})")
 
     # 5. Endpoint de Métricas
