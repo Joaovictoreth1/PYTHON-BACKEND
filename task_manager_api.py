@@ -454,6 +454,14 @@ def delete_project(project_id: int, db: Session = Depends(get_db)):
     return None
 
 
+def validate_task_project(db: Session, project_id: int | None) -> None:
+    if project_id is not None and db.get(ProjectModel, project_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Projeto ID {project_id} não encontrado.",
+        )
+
+
 # ==============================================================================
 # 8. ROTAS DE TAREFAS (CRUD + FILTROS + PAGINAÇÃO)
 # ==============================================================================
@@ -466,13 +474,7 @@ def delete_project(project_id: int, db: Session = Depends(get_db)):
     dependencies=[Depends(verify_api_key)],
 )
 def create_task(task_in: TaskCreate, db: Session = Depends(get_db)):
-    if task_in.project_id is not None:
-        project = db.query(ProjectModel).filter(ProjectModel.id == task_in.project_id).first()
-        if not project:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Projeto ID {task_in.project_id} não encontrado.",
-            )
+    validate_task_project(db, task_in.project_id)
 
     new_task = TaskModel(**task_in.model_dump())
     db.add(new_task)
@@ -541,6 +543,8 @@ def update_task(task_id: int, task_in: TaskUpdate, db: Session = Depends(get_db)
         raise HTTPException(status_code=404, detail=f"Tarefa {task_id} não encontrada.")
 
     update_data = task_in.model_dump(exclude_unset=True)
+    if "project_id" in update_data:
+        validate_task_project(db, update_data["project_id"])
     for field, value in update_data.items():
         setattr(task, field, value)
 
@@ -637,6 +641,11 @@ def run_integration_tests():
     assert client.patch(
         f"/api/v1/tasks/{task_id}", json={"assignee": None}, headers=headers
     ).json()["assignee"] is None
+    task_path = f"/api/v1/tasks/{task_id}"
+    assert client.patch(task_path, json={"project_id": -1}, headers=headers).status_code == 404
+    assert client.get(task_path, headers=headers).json()["project_id"] == project_id
+    assert client.patch(task_path, json={"project_id": None}, headers=headers).json()["project_id"] is None
+    assert client.patch(task_path, json={"project_id": project_id}, headers=headers).status_code == 200
     print("[OK] 6. Tarefa atualizada para 'concluida'.")
 
     # 7. Exclusão em cascata do Projeto
