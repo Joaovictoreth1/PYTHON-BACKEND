@@ -543,7 +543,7 @@ def list_tasks(
         query = query.filter(TaskModel.title.ilike(f"%{search}%"))
 
     total = query.count()
-    items = query.order_by(TaskModel.created_at.desc()).offset(skip).limit(limit).all()
+    items = query.order_by(TaskModel.created_at.desc(), TaskModel.id.desc()).offset(skip).limit(limit).all()
 
     return PaginatedTaskResponse(total=total, skip=skip, limit=limit, items=items)
 
@@ -655,6 +655,18 @@ def run_integration_tests():
     after = client.get("/api/v1/projects", headers=headers)
     assert after.status_code == 200
     assert next(p for p in after.json() if p["id"] == project_id)["task_count"] == 1
+    second = client.post(
+        "/api/v1/tasks", json={"title": "Configurar revisão", "project_id": project_id}, headers=headers
+    )
+    assert second.status_code == 201
+    second_id = second.json()["id"]
+    with SessionLocal() as db:
+        db.get(TaskModel, second_id).created_at = db.get(TaskModel, task_id).created_at
+        db.commit()
+    for skip, expected in enumerate((second_id, task_id)):
+        page = client.get(f"/api/v1/tasks?project_id={project_id}&skip={skip}&limit=1", headers=headers)
+        assert page.status_code == 200
+        assert [item["id"] for item in page.json()["items"]] == [expected]
     print(f"[OK] 4. Tarefa criada no projeto (ID: {task_id})")
 
     # 5. Endpoint de Métricas
