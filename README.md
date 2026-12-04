@@ -24,6 +24,9 @@ Abra <http://127.0.0.1:8000/docs> para ver as rotas e <http://127.0.0.1:8000/hea
 
 Por padrão, a API cria `taskflow_v2.db` no diretório de execução. Use a variável `DATABASE_URL` para escolher outro banco.
 
+Os prazos de tarefas (`due_date`) são normalizados para UTC. Se a data recebida
+não informar um fuso, a API a interpreta como UTC.
+
 ## Testes de integração
 
 Execute a suíte em um banco SQLite descartável, separado dos dados locais:

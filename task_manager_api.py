@@ -186,6 +186,11 @@ class TaskBase(BaseModel):
     def strip_whitespace(cls, v: Optional[str]) -> Optional[str]:
         return v.strip() if isinstance(v, str) else v
 
+    @field_validator("due_date")
+    @classmethod
+    def normalize_due_date(cls, value: datetime | None) -> datetime | None:
+        return utc_due_date(value)
+
 
 class TaskCreate(TaskBase):
     pass
@@ -199,6 +204,11 @@ class TaskUpdate(BaseModel):
     assignee: Optional[str] = Field(None, max_length=100)
     due_date: Optional[datetime] = None
     project_id: Optional[int] = None
+
+    @field_validator("due_date")
+    @classmethod
+    def normalize_due_date(cls, value: datetime | None) -> datetime | None:
+        return utc_due_date(value)
 
     @field_validator("title", "status", "priority")
     @classmethod
@@ -214,6 +224,12 @@ class TaskResponse(TaskBase):
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+def utc_due_date(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
 class PaginatedTaskResponse(BaseModel):
@@ -627,11 +643,13 @@ def run_integration_tests():
             "title": "Configurar pipeline CI/CD",
             "priority": "urgente",
             "assignee": "João Victor",
+            "due_date": "2099-01-01T00:30:00+03:00",
             "project_id": project_id,
         },
         headers=headers,
     )
     assert res_task.status_code == 201
+    assert res_task.json()["due_date"] == "2098-12-31T21:30:00Z"
     task_id = res_task.json()["id"]
     assert client.post("/api/v1/tasks", json={"title": "   "}, headers=headers).status_code == 422
     after = client.get("/api/v1/projects", headers=headers)
@@ -662,6 +680,10 @@ def run_integration_tests():
         f"/api/v1/tasks/{task_id}", json={"assignee": None}, headers=headers
     ).json()["assignee"] is None
     task_path = f"/api/v1/tasks/{task_id}"
+    due = client.patch(task_path, json={"due_date": "2099-01-01T00:30:00-03:00"}, headers=headers)
+    assert due.status_code == 200
+    assert client.get(task_path, headers=headers).json()["due_date"] == "2099-01-01T03:30:00Z"
+    assert client.patch(task_path, json={"due_date": None}, headers=headers).json()["due_date"] is None
     assert client.patch(task_path, json={"project_id": -1}, headers=headers).status_code == 404
     assert client.get(task_path, headers=headers).json()["project_id"] == project_id
     assert client.patch(task_path, json={"project_id": None}, headers=headers).json()["project_id"] is None
