@@ -205,6 +205,11 @@ class TaskUpdate(BaseModel):
     due_date: Optional[datetime] = None
     project_id: Optional[int] = None
 
+    @field_validator("assignee")
+    @classmethod
+    def strip_whitespace(cls, value: str | None) -> str | None:
+        return value.strip() if value is not None else None
+
     @field_validator("due_date")
     @classmethod
     def normalize_due_date(cls, value: datetime | None) -> datetime | None:
@@ -688,6 +693,13 @@ def run_integration_tests():
         invalid = client.patch(f"/api/v1/tasks/{task_id}", json={field: None}, headers=headers)
         assert invalid.status_code == 422
         assert invalid.json()["detail"][0]["loc"] == ["body", field]
+    assigned = client.patch(
+        f"/api/v1/tasks/{task_id}", json={"assignee": "  Maria  "}, headers=headers
+    )
+    assert assigned.status_code == 200
+    assert assigned.json()["assignee"] == "Maria"
+    with SessionLocal() as db:
+        assert db.get(TaskModel, task_id).assignee == "Maria"
     assert client.patch(
         f"/api/v1/tasks/{task_id}", json={"assignee": None}, headers=headers
     ).json()["assignee"] is None
