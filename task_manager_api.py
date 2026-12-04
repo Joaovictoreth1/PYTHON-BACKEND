@@ -19,12 +19,12 @@ import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Dict, Generator, List, Optional
+from typing import Annotated, Dict, Generator, List, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from sqlalchemy import (
     Column,
     DateTime,
@@ -153,14 +153,13 @@ Base.metadata.create_all(bind=engine)
 # 3. SCHEMAS PYDANTIC v2 (VALIDAÇÃO E SERIALIZAÇÃO)
 # ==============================================================================
 
-class ProjectCreate(BaseModel):
-    name: str = Field(..., min_length=3, max_length=120, description="Nome único do projeto")
-    description: Optional[str] = Field(None, max_length=1000, description="Descrição do escopo")
+ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=120)]
+TaskTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=150)]
 
-    @field_validator("name")
-    @classmethod
-    def clean_name(cls, v: str) -> str:
-        return v.strip()
+
+class ProjectCreate(BaseModel):
+    name: ProjectName = Field(description="Nome único do projeto")
+    description: Optional[str] = Field(None, max_length=1000, description="Descrição do escopo")
 
 
 class ProjectResponse(BaseModel):
@@ -174,7 +173,7 @@ class ProjectResponse(BaseModel):
 
 
 class TaskBase(BaseModel):
-    title: str = Field(..., min_length=3, max_length=150, description="Título da tarefa")
+    title: TaskTitle = Field(description="Título da tarefa")
     description: Optional[str] = Field(None, max_length=2000, description="Detalhes técnicos")
     status: TaskStatus = Field(default=TaskStatus.PENDENTE)
     priority: TaskPriority = Field(default=TaskPriority.MEDIA)
@@ -182,7 +181,7 @@ class TaskBase(BaseModel):
     due_date: Optional[datetime] = Field(None, description="Prazo final em formato ISO 8601")
     project_id: Optional[int] = Field(None, description="ID do projeto associado")
 
-    @field_validator("title", "assignee")
+    @field_validator("assignee")
     @classmethod
     def strip_whitespace(cls, v: Optional[str]) -> Optional[str]:
         return v.strip() if isinstance(v, str) else v
@@ -193,13 +192,20 @@ class TaskCreate(TaskBase):
 
 
 class TaskUpdate(BaseModel):
-    title: Optional[str] = Field(None, min_length=3, max_length=150)
+    title: Optional[TaskTitle] = None
     description: Optional[str] = Field(None, max_length=2000)
     status: Optional[TaskStatus] = None
     priority: Optional[TaskPriority] = None
     assignee: Optional[str] = Field(None, max_length=100)
     due_date: Optional[datetime] = None
     project_id: Optional[int] = None
+
+    @field_validator("title", "status", "priority")
+    @classmethod
+    def reject_null(cls, value: str | TaskStatus | TaskPriority | None) -> str | TaskStatus | TaskPriority:
+        if value is None:
+            raise ValueError("O campo não pode ser nulo.")
+        return value
 
 
 class TaskResponse(TaskBase):
@@ -420,16 +426,30 @@ def create_project(project_in: ProjectCreate, db: Session = Depends(get_db)):
     dependencies=[Depends(verify_api_key)],
 )
 def list_projects(db: Session = Depends(get_db)):
-    projects = db.query(ProjectModel).order_by(ProjectModel.created_at.desc()).all()
+    task_counts = (
+        db.query(
+            TaskModel.project_id,
+            func.count(TaskModel.id).label("total"),
+        )
+        .filter(TaskModel.project_id.isnot(None))
+        .group_by(TaskModel.project_id)
+        .subquery()
+    )
+    projects = (
+        db.query(ProjectModel, func.coalesce(task_counts.c.total, 0))
+        .outerjoin(task_counts, task_counts.c.project_id == ProjectModel.id)
+        .order_by(ProjectModel.created_at.desc(), ProjectModel.id.desc())
+        .all()
+    )
     return [
         ProjectResponse(
             id=p.id,
             name=p.name,
             description=p.description,
             created_at=p.created_at,
-            task_count=len(p.tasks),
+            task_count=task_count,
         )
-        for p in projects
+        for p, task_count in projects
     ]
 
 
@@ -448,6 +468,14 @@ def delete_project(project_id: int, db: Session = Depends(get_db)):
     return None
 
 
+def validate_task_project(db: Session, project_id: int | None) -> None:
+    if project_id is not None and db.get(ProjectModel, project_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Projeto ID {project_id} não encontrado.",
+        )
+
+
 # ==============================================================================
 # 8. ROTAS DE TAREFAS (CRUD + FILTROS + PAGINAÇÃO)
 # ==============================================================================
@@ -460,13 +488,7 @@ def delete_project(project_id: int, db: Session = Depends(get_db)):
     dependencies=[Depends(verify_api_key)],
 )
 def create_task(task_in: TaskCreate, db: Session = Depends(get_db)):
-    if task_in.project_id is not None:
-        project = db.query(ProjectModel).filter(ProjectModel.id == task_in.project_id).first()
-        if not project:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Projeto ID {task_in.project_id} não encontrado.",
-            )
+    validate_task_project(db, task_in.project_id)
 
     new_task = TaskModel(**task_in.model_dump())
     db.add(new_task)
@@ -535,6 +557,8 @@ def update_task(task_id: int, task_in: TaskUpdate, db: Session = Depends(get_db)
         raise HTTPException(status_code=404, detail=f"Tarefa {task_id} não encontrada.")
 
     update_data = task_in.model_dump(exclude_unset=True)
+    if "project_id" in update_data:
+        validate_task_project(db, update_data["project_id"])
     for field, value in update_data.items():
         setattr(task, field, value)
 
@@ -590,6 +614,10 @@ def run_integration_tests():
     )
     assert res_proj.status_code == 201
     project_id = res_proj.json()["id"]
+    assert client.post("/api/v1/projects", json={"name": "  x  "}, headers=headers).status_code == 422
+    before = client.get("/api/v1/projects", headers=headers)
+    assert before.status_code == 200
+    assert next(p for p in before.json() if p["id"] == project_id)["task_count"] == 0
     print(f"[OK] 3. Projeto criado (ID: {project_id} | Nome: '{proj_name}')")
 
     # 4. Criação de Tarefa associada ao Projeto
@@ -605,6 +633,10 @@ def run_integration_tests():
     )
     assert res_task.status_code == 201
     task_id = res_task.json()["id"]
+    assert client.post("/api/v1/tasks", json={"title": "   "}, headers=headers).status_code == 422
+    after = client.get("/api/v1/projects", headers=headers)
+    assert after.status_code == 200
+    assert next(p for p in after.json() if p["id"] == project_id)["task_count"] == 1
     print(f"[OK] 4. Tarefa criada no projeto (ID: {task_id})")
 
     # 5. Endpoint de Métricas
@@ -620,6 +652,20 @@ def run_integration_tests():
     )
     assert res_patch.status_code == 200
     assert res_patch.json()["status"] == "concluida"
+    invalid_title = client.patch(f"/api/v1/tasks/{task_id}", json={"title": "  x  "}, headers=headers)
+    assert invalid_title.status_code == 422
+    for field in ("title", "status", "priority"):
+        invalid = client.patch(f"/api/v1/tasks/{task_id}", json={field: None}, headers=headers)
+        assert invalid.status_code == 422
+        assert invalid.json()["detail"][0]["loc"] == ["body", field]
+    assert client.patch(
+        f"/api/v1/tasks/{task_id}", json={"assignee": None}, headers=headers
+    ).json()["assignee"] is None
+    task_path = f"/api/v1/tasks/{task_id}"
+    assert client.patch(task_path, json={"project_id": -1}, headers=headers).status_code == 404
+    assert client.get(task_path, headers=headers).json()["project_id"] == project_id
+    assert client.patch(task_path, json={"project_id": None}, headers=headers).json()["project_id"] is None
+    assert client.patch(task_path, json={"project_id": project_id}, headers=headers).status_code == 200
     print("[OK] 6. Tarefa atualizada para 'concluida'.")
 
     # 7. Exclusão em cascata do Projeto
