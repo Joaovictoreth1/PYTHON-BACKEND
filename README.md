@@ -1,37 +1,62 @@
 # TaskFlow Backend API v2.0
 
-API RESTful para gerenciamento de projetos e tarefas, com FastAPI, SQLAlchemy e Pydantic v2.
+API REST para gerenciar projetos e tarefas, com FastAPI, SQLAlchemy, Pydantic e SQLite por padrão.
 
-## Funcionalidades
+## Instalação e execução local
 
-- CRUD Completo & Relacional: Projetos (1:N) e Tarefas com exclusão em cascata.
-- Segurança & Rate Limiting: Autenticação via X-API-Key com validação criptográfica em tempo constante e limitação de requisições por IP (429 Too Many Requests).
-- Observabilidade: Logs estruturados e cabeçalho X-Process-Time-Ms em todas as respostas.
-- Métricas & Filtros:
-- Paginação (skip/limit), busca textual, filtros combinados e dashboard consolidado em /api/v1/stats.
-- Testes Integrados: Suíte automatizada de ponta a ponta embutida no próprio script.
-
-## Executar localmente
+Use Python 3.10 ou 3.12. Na raiz do repositório:
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-export API_SECRET_KEY="$(.venv/bin/python -c 'import secrets; print(secrets.token_urlsafe(32))')"
-.venv/bin/uvicorn task_manager_api:app --reload
+cp .env.example .env
+.venv/bin/python -c 'import secrets; print(secrets.token_urlsafe(32))'
 ```
 
-Abra <http://127.0.0.1:8000/docs> para ver as rotas e <http://127.0.0.1:8000/health> para verificar a saúde da API. As rotas de projetos e tarefas exigem o cabeçalho `X-API-Key` com o valor de `API_SECRET_KEY`. Defina sua própria chave antes de expor o serviço e não a inclua no repositório.
-
-Por padrão, a API cria `taskflow_v2.db` no diretório de execução. Use a variável `DATABASE_URL` para escolher outro banco.
-
-## Testes de integração
-
-Execute a suíte em um banco SQLite descartável, separado dos dados locais:
+Copie a chave gerada para `API_SECRET_KEY` no seu `.env`. Depois execute:
 
 ```sh
-(
-  test_dir=$(mktemp -d) || exit 1
-  trap 'rm -f "$test_dir/test.db"; rmdir "$test_dir"' EXIT
-  DATABASE_URL="sqlite:///$test_dir/test.db" .venv/bin/python task_manager_api.py
-)
+.venv/bin/python -m uvicorn task_manager_api:app --env-file .env --reload
+```
+
+Abra <http://127.0.0.1:8000/docs> e use **Authorize** para testar as rotas privadas. Use `X-API-Key` com o valor de `API_SECRET_KEY` ao chamar essas rotas de outros clientes. A chave é compartilhada e dá acesso a todos os projetos e tarefas; não há contas nem permissões individuais. Não versione o `.env` e use HTTPS fora do ambiente local.
+
+### Configuração
+
+| Variável | Padrão | Uso |
+| --- | --- | --- |
+| `API_SECRET_KEY` | Obrigatória | Chave de acesso às rotas privadas. A API não inicia se estiver vazia. |
+| `DATABASE_URL` | `sqlite:///./taskflow_v2.db` | URL SQLAlchemy. O banco padrão é criado no diretório de execução. |
+| `RATE_LIMIT_MAX_REQUESTS` | `120` | Máximo de requisições por IP por janela. |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | Duração da janela em segundos. |
+| `CORS_ORIGINS` | Vazio | Origens explícitas separadas por vírgula, como `http://localhost:5173`. |
+
+O limite é mantido em memória por processo. Respostas `429` incluem `Retry-After` em segundos.
+
+## Endpoints
+
+| Método | Rota | O que faz |
+| --- | --- | --- |
+| GET | `/health` | Verifica a conexão com o banco. Pública; retorna `503` se o banco estiver indisponível. |
+| GET | `/api/v1/stats` | Retorna totais de projetos e tarefas, tarefas atrasadas e agrupamentos por status e prioridade. |
+| POST | `/api/v1/projects` | Cria projeto com `name` e `description` opcional. |
+| GET | `/api/v1/projects` | Lista projetos com contagem de tarefas. |
+| DELETE | `/api/v1/projects/{project_id}` | Exclui o projeto e suas tarefas. |
+| POST | `/api/v1/tasks` | Cria tarefa com `title` e outros campos opcionais, incluindo `project_id`. |
+| GET | `/api/v1/tasks` | Lista tarefas com paginação e filtros. |
+| GET | `/api/v1/tasks/{task_id}` | Consulta uma tarefa. |
+| PATCH | `/api/v1/tasks/{task_id}` | Atualiza somente os campos enviados. |
+| DELETE | `/api/v1/tasks/{task_id}` | Exclui uma tarefa. |
+
+A listagem de tarefas aceita `skip`, `limit` (1 a 100), `status`, `priority`, `project_id`, `assignee` e `search` (título). A busca por título ou responsável trata `%` e `_` como texto literal. O prazo `due_date` aceita datas e horas no formato ISO 8601; horários sem fuso são interpretados como UTC.
+
+## Testes e lint
+
+Os testes usam bancos SQLite descartáveis e não precisam de um servidor nem de um `.env`. O GitHub Actions executa as mesmas verificações com Python 3.10 e 3.12.
+
+```sh
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pytest -q
+.venv/bin/python -m ruff check .
+.venv/bin/python -m ruff format --check .
 ```
