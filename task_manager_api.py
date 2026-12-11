@@ -8,36 +8,44 @@ Recursos incluídos:
 - Segurança via X-API-Key com comparação em tempo constante (secrets.compare_digest).
 - Middleware de Rate Limiting por IP e Observabilidade (tempo de resposta nos headers).
 - Paginação, filtros combinados, busca textual e endpoint de métricas (/api/v1/stats).
-- Suíte de testes automatizados integrada (roda ao executar `python task_manager_api.py`).
+- Suíte de testes automatizados com pytest.
 """
 
 import logging
+import math
 import os
 import secrets
-import sys
 import time
-from collections import defaultdict
+from collections import OrderedDict, deque
+from collections.abc import Generator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Annotated, Dict, Generator, List, Optional
+from typing import Annotated
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Security, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from sqlalchemy import (
     Column,
     DateTime,
-    Enum as SQLEnum,
     ForeignKey,
     Integer,
     String,
     Text,
     create_engine,
+    event,
     func,
     text,
 )
+from sqlalchemy import Enum as SQLEnum
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 # ==============================================================================
 # 1. LOGGING E CONFIGURAÇÕES GERAIS
@@ -50,24 +58,97 @@ logging.basicConfig(
 )
 logger = logging.getLogger("taskflow_api")
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./taskflow_v2.db")
-API_SECRET_KEY = os.getenv("API_SECRET_KEY", "dev-secret-key-2026")
-RATE_LIMIT_MAX_REQUESTS = int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "120"))
-RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60"))
-
-engine = create_engine(
-    DATABASE_URL,
-    connect_args={"check_same_thread": False} if "sqlite" in DATABASE_URL else {},
-    echo=False,
-)
-
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
+
+
+@dataclass(frozen=True)
+class Settings:
+    api_secret_key: str = field(default="", repr=False)
+    database_url: str = "sqlite:///./taskflow_v2.db"
+    rate_limit_max_requests: int = 120
+    rate_limit_window_seconds: int = 60
+    cors_origins: tuple[str, ...] = ()
+
+    @classmethod
+    def from_env(cls):
+        return cls(
+            api_secret_key=os.getenv("API_SECRET_KEY", ""),
+            database_url=os.getenv("DATABASE_URL", cls.database_url),
+            rate_limit_max_requests=int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "120")),
+            rate_limit_window_seconds=int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60")),
+            cors_origins=tuple(
+                origin.strip()
+                for origin in os.getenv("CORS_ORIGINS", "").split(",")
+                if origin.strip()
+            ),
+        )
+
+    def validate(self):
+        if not self.api_secret_key.strip():
+            raise ValueError("Defina API_SECRET_KEY antes de iniciar a API.")
+        if self.rate_limit_max_requests < 1 or self.rate_limit_window_seconds < 1:
+            raise ValueError(
+                "RATE_LIMIT_MAX_REQUESTS e RATE_LIMIT_WINDOW_SECONDS devem ser positivos."
+            )
+        if "*" in self.cors_origins:
+            raise ValueError("CORS_ORIGINS deve conter origens explícitas, sem '*'.")
+
+
+def build_engine(database_url: str):
+    url = make_url(database_url)
+    if url.get_backend_name() != "sqlite":
+        return create_engine(url, hide_parameters=True)
+
+    options = {"poolclass": StaticPool} if url.database in {None, "", ":memory:"} else {}
+    engine = create_engine(
+        url, connect_args={"check_same_thread": False}, hide_parameters=True, **options
+    )
+
+    @event.listens_for(engine, "connect")
+    def enable_foreign_keys(connection, _):
+        cursor = connection.cursor()
+        try:
+            cursor.execute("PRAGMA foreign_keys=ON")
+        finally:
+            cursor.close()
+
+    return engine
+
+
+class RateLimiter:
+    def __init__(self, limit: int, window: int, max_clients: int = 4096):
+        self.limit = limit
+        self.window = window
+        self.max_clients = max_clients
+        self.clients: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def retry_after(self, client: str, now: float) -> int | None:
+        cutoff = now - self.window
+        while self.clients:
+            oldest = next(iter(self.clients.values()))
+            if oldest[-1] > cutoff:
+                break
+            self.clients.popitem(last=False)
+
+        history = self.clients.get(client)
+        if history is None:
+            if len(self.clients) >= self.max_clients:
+                oldest = next(iter(self.clients.values()))
+                return max(1, math.ceil(oldest[-1] + self.window - now))
+            history = self.clients[client] = deque()
+        while history and history[0] <= cutoff:
+            history.popleft()
+        if len(history) >= self.limit:
+            return max(1, math.ceil(history[0] + self.window - now))
+        history.append(now)
+        self.clients.move_to_end(client)
+        return None
 
 
 # ==============================================================================
 # 2. ENUMS E MODELOS RELACIONAIS (ORM)
 # ==============================================================================
+
 
 class TaskStatus(str, Enum):
     PENDENTE = "pendente"
@@ -86,6 +167,7 @@ class TaskPriority(str, Enum):
 
 class ProjectModel(Base):
     """Tabela de projetos que agrupam múltiplas tarefas (Relacionamento 1:N)."""
+
     __tablename__ = "projects"
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
@@ -101,11 +183,13 @@ class ProjectModel(Base):
         "TaskModel",
         back_populates="project",
         cascade="all, delete-orphan",
+        passive_deletes=True,
     )
 
 
 class TaskModel(Base):
     """Tabela principal de tarefas."""
+
     __tablename__ = "tasks"
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
@@ -146,26 +230,36 @@ class TaskModel(Base):
     project = relationship("ProjectModel", back_populates="tasks")
 
 
-Base.metadata.create_all(bind=engine)
-
-
 # ==============================================================================
 # 3. SCHEMAS PYDANTIC v2 (VALIDAÇÃO E SERIALIZAÇÃO)
 # ==============================================================================
 
 ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=120)]
 TaskTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=150)]
+Assignee = Annotated[str, StringConstraints(strip_whitespace=True, max_length=100)]
+
+
+def as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return (
+        value.replace(tzinfo=timezone.utc)
+        if value.tzinfo is None
+        else value.astimezone(timezone.utc)
+    )
 
 
 class ProjectCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: ProjectName = Field(description="Nome único do projeto")
-    description: Optional[str] = Field(None, max_length=1000, description="Descrição do escopo")
+    description: str | None = Field(None, max_length=1000, description="Descrição do escopo")
 
 
 class ProjectResponse(BaseModel):
     id: int
     name: str
-    description: Optional[str]
+    description: str | None
     created_at: datetime
     task_count: int = 0
 
@@ -174,35 +268,37 @@ class ProjectResponse(BaseModel):
 
 class TaskBase(BaseModel):
     title: TaskTitle = Field(description="Título da tarefa")
-    description: Optional[str] = Field(None, max_length=2000, description="Detalhes técnicos")
+    description: str | None = Field(None, max_length=2000, description="Detalhes técnicos")
     status: TaskStatus = Field(default=TaskStatus.PENDENTE)
     priority: TaskPriority = Field(default=TaskPriority.MEDIA)
-    assignee: Optional[str] = Field(None, max_length=100, description="Responsável")
-    due_date: Optional[datetime] = Field(None, description="Prazo final em formato ISO 8601")
-    project_id: Optional[int] = Field(None, description="ID do projeto associado")
+    assignee: Assignee | None = Field(None, description="Responsável")
+    due_date: datetime | None = Field(None, description="Prazo final em formato ISO 8601")
+    project_id: int | None = Field(None, description="ID do projeto associado")
 
-    @field_validator("assignee")
-    @classmethod
-    def strip_whitespace(cls, v: Optional[str]) -> Optional[str]:
-        return v.strip() if isinstance(v, str) else v
+    normalize_due_date = field_validator("due_date")(as_utc)
 
 
 class TaskCreate(TaskBase):
-    pass
+    model_config = ConfigDict(extra="forbid")
 
 
 class TaskUpdate(BaseModel):
-    title: Optional[TaskTitle] = None
-    description: Optional[str] = Field(None, max_length=2000)
-    status: Optional[TaskStatus] = None
-    priority: Optional[TaskPriority] = None
-    assignee: Optional[str] = Field(None, max_length=100)
-    due_date: Optional[datetime] = None
-    project_id: Optional[int] = None
+    model_config = ConfigDict(extra="forbid")
+
+    title: TaskTitle | None = None
+    description: str | None = Field(None, max_length=2000)
+    status: TaskStatus | None = None
+    priority: TaskPriority | None = None
+    assignee: Assignee | None = None
+    due_date: datetime | None = None
+    project_id: int | None = None
+    normalize_due_date = field_validator("due_date")(as_utc)
 
     @field_validator("title", "status", "priority")
     @classmethod
-    def reject_null(cls, value: str | TaskStatus | TaskPriority | None) -> str | TaskStatus | TaskPriority:
+    def reject_null(
+        cls, value: str | TaskStatus | TaskPriority | None
+    ) -> str | TaskStatus | TaskPriority:
         if value is None:
             raise ValueError("O campo não pode ser nulo.")
         return value
@@ -214,21 +310,22 @@ class TaskResponse(TaskBase):
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+    normalize_timestamps = field_validator("created_at", "updated_at")(as_utc)
 
 
 class PaginatedTaskResponse(BaseModel):
     total: int
     skip: int
     limit: int
-    items: List[TaskResponse]
+    items: list[TaskResponse]
 
 
 class StatsResponse(BaseModel):
     total_projects: int
     total_tasks: int
     overdue_tasks: int
-    by_status: Dict[str, int]
-    by_priority: Dict[str, int]
+    by_status: dict[str, int]
+    by_priority: dict[str, int]
 
 
 class HealthResponse(BaseModel):
@@ -242,20 +339,23 @@ class HealthResponse(BaseModel):
 # 4. DEPENDÊNCIAS (SESSÃO DB E SEGURANÇA)
 # ==============================================================================
 
-def get_db() -> Generator[Session, None, None]:
-    db = SessionLocal()
-    try:
+
+def get_db(request: Request) -> Generator[Session, None, None]:
+    with request.app.state.session_factory() as db:
         yield db
-    finally:
-        db.close()
 
 
-def verify_api_key(x_api_key: str = Header(..., description="Chave secreta X-API-Key")):
+api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+def verify_api_key(request: Request, x_api_key: Annotated[str | None, Security(api_key_header)]):
     """Valida a chave da API em tempo constante para prevenir timing attacks."""
-    if not secrets.compare_digest(x_api_key, API_SECRET_KEY):
+    expected = request.app.state.settings.api_secret_key
+    if x_api_key is None or not secrets.compare_digest(x_api_key.encode(), expected.encode()):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Chave de API (X-API-Key) inválida.",
+            detail="Chave de API (X-API-Key) ausente ou inválida.",
+            headers={"WWW-Authenticate": "APIKey"},
         )
     return x_api_key
 
@@ -264,47 +364,24 @@ def verify_api_key(x_api_key: str = Header(..., description="Chave secreta X-API
 # 5. APLICAÇÃO FASTAPI E MIDDLEWARES (OBSERVABILIDADE + RATE LIMIT)
 # ==============================================================================
 
-app = FastAPI(
-    title="TaskFlow Backend API",
-    description="API RESTful corporativa com projetos, tarefas, métricas e rate limiting.",
-    version="2.0.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-_request_history: Dict[str, List[float]] = defaultdict(list)
+router = APIRouter()
 
 
-@app.middleware("http")
 async def observability_and_rate_limit_middleware(request: Request, call_next):
     """Controla limite de requisições por IP e mede tempo de resposta."""
     client_ip = request.client.host if request.client else "unknown"
-    now = time.time()
-
-    # Limpa registros fora da janela de tempo
-    _request_history[client_ip] = [
-        ts for ts in _request_history[client_ip] if now - ts < RATE_LIMIT_WINDOW_SECONDS
-    ]
-
-    if len(_request_history[client_ip]) >= RATE_LIMIT_MAX_REQUESTS:
-        return JSONResponse(
+    now = time.monotonic()
+    retry_after = request.app.state.rate_limiter.retry_after(client_ip, now)
+    if retry_after is None:
+        response = await call_next(request)
+    else:
+        response = JSONResponse(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             content={"detail": "Limite de requisições excedido. Tente novamente em instantes."},
+            headers={"Retry-After": str(retry_after)},
         )
 
-    _request_history[client_ip].append(now)
-
-    start_time = time.perf_counter()
-    response = await call_next(request)
-    elapsed_ms = (time.perf_counter() - start_time) * 1000
+    elapsed_ms = (time.monotonic() - now) * 1000
 
     response.headers["X-Process-Time-Ms"] = f"{elapsed_ms:.2f}"
     logger.info(
@@ -318,9 +395,8 @@ async def observability_and_rate_limit_middleware(request: Request, call_next):
     return response
 
 
-@app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    logger.error("Erro não tratado em %s: %s", request.url.path, str(exc))
+    logger.error("Erro não tratado em %s: %s", request.url.path, type(exc).__name__)
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         content={"error": "Erro interno no servidor", "path": request.url.path},
@@ -331,10 +407,14 @@ async def global_exception_handler(request: Request, exc: Exception):
 # 6. ROTAS DE MONITORAMENTO E MÉTRICAS
 # ==============================================================================
 
-@app.get("/health", response_model=HealthResponse, tags=["Monitoramento"])
+
+@router.get("/health", response_model=HealthResponse, tags=["Monitoramento"])
 def health_check(db: Session = Depends(get_db)):
     """Verifica disponibilidade da API e conexão com o banco."""
-    db.execute(text("SELECT 1"))
+    try:
+        db.execute(text("SELECT 1"))
+    except SQLAlchemyError:
+        raise HTTPException(status_code=503, detail="Banco de dados indisponível.") from None
     return HealthResponse(
         status="online",
         version="2.0.0",
@@ -343,7 +423,7 @@ def health_check(db: Session = Depends(get_db)):
     )
 
 
-@app.get(
+@router.get(
     "/api/v1/stats",
     response_model=StatsResponse,
     tags=["Monitoramento"],
@@ -367,14 +447,10 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
     )
 
     status_rows = (
-        db.query(TaskModel.status, func.count(TaskModel.id))
-        .group_by(TaskModel.status)
-        .all()
+        db.query(TaskModel.status, func.count(TaskModel.id)).group_by(TaskModel.status).all()
     )
     priority_rows = (
-        db.query(TaskModel.priority, func.count(TaskModel.id))
-        .group_by(TaskModel.priority)
-        .all()
+        db.query(TaskModel.priority, func.count(TaskModel.id)).group_by(TaskModel.priority).all()
     )
 
     return StatsResponse(
@@ -390,7 +466,8 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
 # 7. ROTAS DE PROJETOS (CRUD)
 # ==============================================================================
 
-@app.post(
+
+@router.post(
     "/api/v1/projects",
     response_model=ProjectResponse,
     status_code=status.HTTP_201_CREATED,
@@ -398,16 +475,19 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
     dependencies=[Depends(verify_api_key)],
 )
 def create_project(project_in: ProjectCreate, db: Session = Depends(get_db)):
-    existing = db.query(ProjectModel).filter(ProjectModel.name == project_in.name).first()
-    if existing:
+    project = ProjectModel(**project_in.model_dump())
+    db.add(project)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.query(ProjectModel.id).filter(ProjectModel.name == project_in.name).first()
+        if existing is None:
+            raise
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Já existe um projeto chamado '{project_in.name}'.",
-        )
-
-    project = ProjectModel(**project_in.model_dump())
-    db.add(project)
-    db.commit()
+        ) from None
     db.refresh(project)
 
     return ProjectResponse(
@@ -419,9 +499,9 @@ def create_project(project_in: ProjectCreate, db: Session = Depends(get_db)):
     )
 
 
-@app.get(
+@router.get(
     "/api/v1/projects",
-    response_model=List[ProjectResponse],
+    response_model=list[ProjectResponse],
     tags=["Projetos"],
     dependencies=[Depends(verify_api_key)],
 )
@@ -453,7 +533,7 @@ def list_projects(db: Session = Depends(get_db)):
     ]
 
 
-@app.delete(
+@router.delete(
     "/api/v1/projects/{project_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     tags=["Projetos"],
@@ -476,11 +556,21 @@ def validate_task_project(db: Session, project_id: int | None) -> None:
         )
 
 
+def commit_task(db: Session, project_id: int | None) -> None:
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        validate_task_project(db, project_id)
+        raise
+
+
 # ==============================================================================
 # 8. ROTAS DE TAREFAS (CRUD + FILTROS + PAGINAÇÃO)
 # ==============================================================================
 
-@app.post(
+
+@router.post(
     "/api/v1/tasks",
     response_model=TaskResponse,
     status_code=status.HTTP_201_CREATED,
@@ -492,12 +582,12 @@ def create_task(task_in: TaskCreate, db: Session = Depends(get_db)):
 
     new_task = TaskModel(**task_in.model_dump())
     db.add(new_task)
-    db.commit()
+    commit_task(db, task_in.project_id)
     db.refresh(new_task)
     return new_task
 
 
-@app.get(
+@router.get(
     "/api/v1/tasks",
     response_model=PaginatedTaskResponse,
     tags=["Tarefas"],
@@ -506,11 +596,11 @@ def create_task(task_in: TaskCreate, db: Session = Depends(get_db)):
 def list_tasks(
     skip: int = Query(0, ge=0),
     limit: int = Query(10, ge=1, le=100),
-    status_filter: Optional[TaskStatus] = Query(None, alias="status"),
-    priority_filter: Optional[TaskPriority] = Query(None, alias="priority"),
-    project_id: Optional[int] = Query(None),
-    assignee: Optional[str] = Query(None),
-    search: Optional[str] = Query(None, min_length=2),
+    status_filter: TaskStatus | None = Query(None, alias="status"),
+    priority_filter: TaskPriority | None = Query(None, alias="priority"),
+    project_id: int | None = Query(None),
+    assignee: str | None = Query(None, min_length=1, max_length=100),
+    search: str | None = Query(None, min_length=2, max_length=150),
     db: Session = Depends(get_db),
 ):
     query = db.query(TaskModel)
@@ -522,17 +612,22 @@ def list_tasks(
     if project_id is not None:
         query = query.filter(TaskModel.project_id == project_id)
     if assignee:
-        query = query.filter(TaskModel.assignee.ilike(f"%{assignee}%"))
+        query = query.filter(TaskModel.assignee.icontains(assignee, autoescape=True))
     if search:
-        query = query.filter(TaskModel.title.ilike(f"%{search}%"))
+        query = query.filter(TaskModel.title.icontains(search, autoescape=True))
 
     total = query.count()
-    items = query.order_by(TaskModel.created_at.desc()).offset(skip).limit(limit).all()
+    items = (
+        query.order_by(TaskModel.created_at.desc(), TaskModel.id.desc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
 
     return PaginatedTaskResponse(total=total, skip=skip, limit=limit, items=items)
 
 
-@app.get(
+@router.get(
     "/api/v1/tasks/{task_id}",
     response_model=TaskResponse,
     tags=["Tarefas"],
@@ -545,7 +640,7 @@ def get_task(task_id: int, db: Session = Depends(get_db)):
     return task
 
 
-@app.patch(
+@router.patch(
     "/api/v1/tasks/{task_id}",
     response_model=TaskResponse,
     tags=["Tarefas"],
@@ -559,16 +654,16 @@ def update_task(task_id: int, task_in: TaskUpdate, db: Session = Depends(get_db)
     update_data = task_in.model_dump(exclude_unset=True)
     if "project_id" in update_data:
         validate_task_project(db, update_data["project_id"])
-    for field, value in update_data.items():
-        setattr(task, field, value)
+    for name, value in update_data.items():
+        setattr(task, name, value)
 
     task.updated_at = datetime.now(timezone.utc)
-    db.commit()
+    commit_task(db, task.project_id)
     db.refresh(task)
     return task
 
 
-@app.delete(
+@router.delete(
     "/api/v1/tasks/{task_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     tags=["Tarefas"],
@@ -583,105 +678,41 @@ def delete_task(task_id: int, db: Session = Depends(get_db)):
     return None
 
 
-# ==============================================================================
-# 9. SUÍTE DE TESTES AUTOMATIZADOS INTEGRADA
-# ==============================================================================
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings if settings is not None else Settings.from_env()
 
-def run_integration_tests():
-    from fastapi.testclient import TestClient
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        settings.validate()
+        engine = build_engine(settings.database_url)
+        try:
+            Base.metadata.create_all(bind=engine)
+            application.state.settings = settings
+            application.state.session_factory = sessionmaker(bind=engine, autoflush=False)
+            application.state.rate_limiter = RateLimiter(
+                settings.rate_limit_max_requests, settings.rate_limit_window_seconds
+            )
+            yield
+        finally:
+            engine.dispose()
 
-    print("\n=== Executando Suíte de Testes TaskFlow API v2.0 ===\n")
-    client = TestClient(app)
-    headers = {"X-API-Key": API_SECRET_KEY}
-
-    # 1. Health Check
-    res = client.get("/health")
-    assert res.status_code == 200
-    assert "X-Process-Time-Ms" in res.headers
-    print(f"[OK] 1. Health Check operacional (Tempo: {res.headers['X-Process-Time-Ms']}ms)")
-
-    # 2. Bloqueio de segurança
-    res_unauth = client.get("/api/v1/tasks", headers={"X-API-Key": "chave-errada"})
-    assert res_unauth.status_code == 401
-    print("[OK] 2. Segurança X-API-Key validada.")
-
-    # 3. Criação de Projeto
-    proj_name = f"Plataforma Core {int(time.time())}"
-    res_proj = client.post(
-        "/api/v1/projects",
-        json={"name": proj_name, "description": "Infraestrutura backend"},
-        headers=headers,
+    application = FastAPI(
+        title="TaskFlow Backend API",
+        description="API RESTful com projetos, tarefas, métricas e rate limiting.",
+        version="2.0.0",
+        lifespan=lifespan,
     )
-    assert res_proj.status_code == 201
-    project_id = res_proj.json()["id"]
-    assert client.post("/api/v1/projects", json={"name": "  x  "}, headers=headers).status_code == 422
-    before = client.get("/api/v1/projects", headers=headers)
-    assert before.status_code == 200
-    assert next(p for p in before.json() if p["id"] == project_id)["task_count"] == 0
-    print(f"[OK] 3. Projeto criado (ID: {project_id} | Nome: '{proj_name}')")
-
-    # 4. Criação de Tarefa associada ao Projeto
-    res_task = client.post(
-        "/api/v1/tasks",
-        json={
-            "title": "Configurar pipeline CI/CD",
-            "priority": "urgente",
-            "assignee": "João Victor",
-            "project_id": project_id,
-        },
-        headers=headers,
+    application.include_router(router)
+    application.add_exception_handler(Exception, global_exception_handler)
+    application.middleware("http")(observability_and_rate_limit_middleware)
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
+        allow_headers=["X-API-Key", "Content-Type"],
+        expose_headers=["X-Process-Time-Ms", "Retry-After"],
     )
-    assert res_task.status_code == 201
-    task_id = res_task.json()["id"]
-    assert client.post("/api/v1/tasks", json={"title": "   "}, headers=headers).status_code == 422
-    after = client.get("/api/v1/projects", headers=headers)
-    assert after.status_code == 200
-    assert next(p for p in after.json() if p["id"] == project_id)["task_count"] == 1
-    print(f"[OK] 4. Tarefa criada no projeto (ID: {task_id})")
-
-    # 5. Endpoint de Métricas
-    res_stats = client.get("/api/v1/stats", headers=headers)
-    assert res_stats.status_code == 200
-    print(f"[OK] 5. Dashboard de métricas: {res_stats.json()}")
-
-    # 6. Atualização parcial
-    res_patch = client.patch(
-        f"/api/v1/tasks/{task_id}",
-        json={"status": "concluida"},
-        headers=headers,
-    )
-    assert res_patch.status_code == 200
-    assert res_patch.json()["status"] == "concluida"
-    invalid_title = client.patch(f"/api/v1/tasks/{task_id}", json={"title": "  x  "}, headers=headers)
-    assert invalid_title.status_code == 422
-    for field in ("title", "status", "priority"):
-        invalid = client.patch(f"/api/v1/tasks/{task_id}", json={field: None}, headers=headers)
-        assert invalid.status_code == 422
-        assert invalid.json()["detail"][0]["loc"] == ["body", field]
-    assert client.patch(
-        f"/api/v1/tasks/{task_id}", json={"assignee": None}, headers=headers
-    ).json()["assignee"] is None
-    task_path = f"/api/v1/tasks/{task_id}"
-    assert client.patch(task_path, json={"project_id": -1}, headers=headers).status_code == 404
-    assert client.get(task_path, headers=headers).json()["project_id"] == project_id
-    assert client.patch(task_path, json={"project_id": None}, headers=headers).json()["project_id"] is None
-    assert client.patch(task_path, json={"project_id": project_id}, headers=headers).status_code == 200
-    print("[OK] 6. Tarefa atualizada para 'concluida'.")
-
-    # 7. Exclusão em cascata do Projeto
-    res_del = client.delete(f"/api/v1/projects/{project_id}", headers=headers)
-    assert res_del.status_code == 204
-    res_check = client.get(f"/api/v1/tasks/{task_id}", headers=headers)
-    assert res_check.status_code == 404
-    print("[OK] 7. Exclusão em cascata (Projeto -> Tarefas) validada.")
-
-    print("\nTodos os 7 testes passaram! Para iniciar o servidor web:")
-    print("uvicorn task_manager_api:app --reload\n")
+    return application
 
 
-if __name__ == "__main__":
-    try:
-        run_integration_tests()
-    except ImportError as exc:
-        print(f"Erro: dependência ausente ({exc}). Instale com: pip install -r requirements.txt")
-        sys.exit(1)
+app = create_app()
