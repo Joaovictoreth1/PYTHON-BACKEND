@@ -184,7 +184,10 @@ class TaskBase(BaseModel):
     @field_validator("assignee")
     @classmethod
     def strip_whitespace(cls, v: Optional[str]) -> Optional[str]:
-        return v.strip() if isinstance(v, str) else v
+        if isinstance(v, str):
+            stripped = v.strip()
+            return stripped or None
+        return v
 
 
 class TaskCreate(TaskBase):
@@ -199,6 +202,14 @@ class TaskUpdate(BaseModel):
     assignee: Optional[str] = Field(None, max_length=100)
     due_date: Optional[datetime] = None
     project_id: Optional[int] = None
+
+    @field_validator("assignee")
+    @classmethod
+    def strip_assignee(cls, v: Optional[str]) -> Optional[str]:
+        if isinstance(v, str):
+            stripped = v.strip()
+            return stripped or None
+        return v
 
     @field_validator("title", "status", "priority")
     @classmethod
