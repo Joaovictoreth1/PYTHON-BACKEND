@@ -289,24 +289,32 @@ async def observability_and_rate_limit_middleware(request: Request, call_next):
     client_ip = request.client.host if request.client else "unknown"
     now = time.time()
 
-    # Limpa registros fora da janela de tempo
-    _request_history[client_ip] = [
-        ts for ts in _request_history[client_ip] if now - ts < RATE_LIMIT_WINDOW_SECONDS
+    # Limpa registros fora da janela de tempo e evita acúmulo de IPs inativos
+    recent = [
+        ts for ts in _request_history.get(client_ip, []) if now - ts < RATE_LIMIT_WINDOW_SECONDS
     ]
+    if recent:
+        _request_history[client_ip] = recent
+    else:
+        _request_history.pop(client_ip, None)
 
-    if len(_request_history[client_ip]) >= RATE_LIMIT_MAX_REQUESTS:
+    if len(recent) >= RATE_LIMIT_MAX_REQUESTS:
+        retry_after = max(1, int(RATE_LIMIT_WINDOW_SECONDS - (now - recent[0])) + 1)
         return JSONResponse(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             content={"detail": "Limite de requisições excedido. Tente novamente em instantes."},
+            headers={"Retry-After": str(retry_after)},
         )
 
     _request_history[client_ip].append(now)
+    remaining = max(0, RATE_LIMIT_MAX_REQUESTS - len(_request_history[client_ip]))
 
     start_time = time.perf_counter()
     response = await call_next(request)
     elapsed_ms = (time.perf_counter() - start_time) * 1000
 
     response.headers["X-Process-Time-Ms"] = f"{elapsed_ms:.2f}"
+    response.headers["X-RateLimit-Remaining"] = str(remaining)
     logger.info(
         "%s %s | Status: %d | IP: %s | Tempo: %.2fms",
         request.method,
