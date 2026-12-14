@@ -516,6 +516,11 @@ def create_task(task_in: TaskCreate, db: Session = Depends(get_db)):
     return new_task
 
 
+def _escape_like(value: str) -> str:
+    """Escapa caracteres curinga LIKE (\\, %, _) para busca literal."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 @app.get(
     "/api/v1/tasks",
     response_model=PaginatedTaskResponse,
@@ -541,9 +546,9 @@ def list_tasks(
     if project_id is not None:
         query = query.filter(TaskModel.project_id == project_id)
     if assignee:
-        query = query.filter(TaskModel.assignee.ilike(f"%{assignee}%"))
+        query = query.filter(TaskModel.assignee.ilike(f"%{_escape_like(assignee)}%", escape="\\"))
     if search:
-        query = query.filter(TaskModel.title.ilike(f"%{search}%"))
+        query = query.filter(TaskModel.title.ilike(f"%{_escape_like(search)}%", escape="\\"))
 
     total = query.count()
     items = query.order_by(TaskModel.created_at.desc()).offset(skip).limit(limit).all()
