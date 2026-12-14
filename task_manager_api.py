@@ -295,10 +295,16 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGINS", "*").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=CORS_ORIGINS,
+    allow_credentials="*" not in CORS_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -703,6 +709,7 @@ def run_integration_tests():
     res = client.get("/health")
     assert res.status_code == 200
     assert "X-Process-Time-Ms" in res.headers
+    assert "X-RateLimit-Remaining" in res.headers
     print(f"[OK] 1. Health Check operacional (Tempo: {res.headers['X-Process-Time-Ms']}ms)")
 
     # 2. Bloqueio de segurança
@@ -771,7 +778,29 @@ def run_integration_tests():
     assert client.get(task_path, headers=headers).json()["project_id"] == project_id
     assert client.patch(task_path, json={"project_id": None}, headers=headers).json()["project_id"] is None
     assert client.patch(task_path, json={"project_id": project_id}, headers=headers).status_code == 200
-    print("[OK] 6. Tarefa atualizada para 'concluida'.")
+    assert (
+        client.patch(task_path, json={"assignee": "  Maria  "}, headers=headers).json()["assignee"]
+        == "Maria"
+    )
+    assert (
+        client.patch(task_path, json={"assignee": "   "}, headers=headers).json()["assignee"]
+        is None
+    )
+    assert (
+        client.get("/api/v1/tasks", params={"search": "100%"}, headers=headers).json()["total"]
+        == 0
+    )
+    res_get_proj = client.get(f"/api/v1/projects/{project_id}", headers=headers)
+    assert res_get_proj.status_code == 200
+    assert res_get_proj.json()["task_count"] == 1
+    res_patch_proj = client.patch(
+        f"/api/v1/projects/{project_id}",
+        json={"description": "Escopo atualizado"},
+        headers=headers,
+    )
+    assert res_patch_proj.status_code == 200
+    assert res_patch_proj.json()["description"] == "Escopo atualizado"
+    print("[OK] 6. Tarefa e projeto atualizados e filtros validados.")
 
     # 7. Exclusão em cascata do Projeto
     res_del = client.delete(f"/api/v1/projects/{project_id}", headers=headers)
