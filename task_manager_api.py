@@ -162,6 +162,18 @@ class ProjectCreate(BaseModel):
     description: Optional[str] = Field(None, max_length=1000, description="Descrição do escopo")
 
 
+class ProjectUpdate(BaseModel):
+    name: Optional[ProjectName] = None
+    description: Optional[str] = Field(None, max_length=1000)
+
+    @field_validator("name")
+    @classmethod
+    def reject_null_name(cls, value: Optional[str]) -> str:
+        if value is None:
+            raise ValueError("O nome do projeto não pode ser nulo.")
+        return value
+
+
 class ProjectResponse(BaseModel):
     id: int
     name: str
@@ -184,7 +196,10 @@ class TaskBase(BaseModel):
     @field_validator("assignee")
     @classmethod
     def strip_whitespace(cls, v: Optional[str]) -> Optional[str]:
-        return v.strip() if isinstance(v, str) else v
+        if isinstance(v, str):
+            stripped = v.strip()
+            return stripped or None
+        return v
 
 
 class TaskCreate(TaskBase):
@@ -199,6 +214,14 @@ class TaskUpdate(BaseModel):
     assignee: Optional[str] = Field(None, max_length=100)
     due_date: Optional[datetime] = None
     project_id: Optional[int] = None
+
+    @field_validator("assignee")
+    @classmethod
+    def strip_assignee(cls, v: Optional[str]) -> Optional[str]:
+        if isinstance(v, str):
+            stripped = v.strip()
+            return stripped or None
+        return v
 
     @field_validator("title", "status", "priority")
     @classmethod
@@ -272,10 +295,16 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGINS", "*").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=CORS_ORIGINS,
+    allow_credentials="*" not in CORS_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -289,24 +318,32 @@ async def observability_and_rate_limit_middleware(request: Request, call_next):
     client_ip = request.client.host if request.client else "unknown"
     now = time.time()
 
-    # Limpa registros fora da janela de tempo
-    _request_history[client_ip] = [
-        ts for ts in _request_history[client_ip] if now - ts < RATE_LIMIT_WINDOW_SECONDS
+    # Limpa registros fora da janela de tempo e evita acúmulo de IPs inativos
+    recent = [
+        ts for ts in _request_history.get(client_ip, []) if now - ts < RATE_LIMIT_WINDOW_SECONDS
     ]
+    if recent:
+        _request_history[client_ip] = recent
+    else:
+        _request_history.pop(client_ip, None)
 
-    if len(_request_history[client_ip]) >= RATE_LIMIT_MAX_REQUESTS:
+    if len(recent) >= RATE_LIMIT_MAX_REQUESTS:
+        retry_after = max(1, int(RATE_LIMIT_WINDOW_SECONDS - (now - recent[0])) + 1)
         return JSONResponse(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             content={"detail": "Limite de requisições excedido. Tente novamente em instantes."},
+            headers={"Retry-After": str(retry_after)},
         )
 
     _request_history[client_ip].append(now)
+    remaining = max(0, RATE_LIMIT_MAX_REQUESTS - len(_request_history[client_ip]))
 
     start_time = time.perf_counter()
     response = await call_next(request)
     elapsed_ms = (time.perf_counter() - start_time) * 1000
 
     response.headers["X-Process-Time-Ms"] = f"{elapsed_ms:.2f}"
+    response.headers["X-RateLimit-Remaining"] = str(remaining)
     logger.info(
         "%s %s | Status: %d | IP: %s | Tempo: %.2fms",
         request.method,
@@ -453,6 +490,75 @@ def list_projects(db: Session = Depends(get_db)):
     ]
 
 
+@app.get(
+    "/api/v1/projects/{project_id}",
+    response_model=ProjectResponse,
+    tags=["Projetos"],
+    dependencies=[Depends(verify_api_key)],
+)
+def get_project(project_id: int, db: Session = Depends(get_db)):
+    project = db.get(ProjectModel, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+    task_count = (
+        db.query(func.count(TaskModel.id))
+        .filter(TaskModel.project_id == project_id)
+        .scalar()
+        or 0
+    )
+    return ProjectResponse(
+        id=project.id,
+        name=project.name,
+        description=project.description,
+        created_at=project.created_at,
+        task_count=task_count,
+    )
+
+
+@app.patch(
+    "/api/v1/projects/{project_id}",
+    response_model=ProjectResponse,
+    tags=["Projetos"],
+    dependencies=[Depends(verify_api_key)],
+)
+def update_project(project_id: int, project_in: ProjectUpdate, db: Session = Depends(get_db)):
+    project = db.get(ProjectModel, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+
+    update_data = project_in.model_dump(exclude_unset=True)
+    if "name" in update_data and update_data["name"] != project.name:
+        existing = (
+            db.query(ProjectModel)
+            .filter(ProjectModel.name == update_data["name"], ProjectModel.id != project_id)
+            .first()
+        )
+        if existing:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Já existe um projeto chamado '{update_data['name']}'.",
+            )
+
+    for field, value in update_data.items():
+        setattr(project, field, value)
+
+    db.commit()
+    db.refresh(project)
+    task_count = (
+        db.query(func.count(TaskModel.id))
+        .filter(TaskModel.project_id == project_id)
+        .scalar()
+        or 0
+    )
+    return ProjectResponse(
+        id=project.id,
+        name=project.name,
+        description=project.description,
+        created_at=project.created_at,
+        task_count=task_count,
+    )
+
+
 @app.delete(
     "/api/v1/projects/{project_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -497,6 +603,11 @@ def create_task(task_in: TaskCreate, db: Session = Depends(get_db)):
     return new_task
 
 
+def _escape_like(value: str) -> str:
+    """Escapa caracteres curinga LIKE (\\, %, _) para busca literal."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 @app.get(
     "/api/v1/tasks",
     response_model=PaginatedTaskResponse,
@@ -522,9 +633,9 @@ def list_tasks(
     if project_id is not None:
         query = query.filter(TaskModel.project_id == project_id)
     if assignee:
-        query = query.filter(TaskModel.assignee.ilike(f"%{assignee}%"))
+        query = query.filter(TaskModel.assignee.ilike(f"%{_escape_like(assignee)}%", escape="\\"))
     if search:
-        query = query.filter(TaskModel.title.ilike(f"%{search}%"))
+        query = query.filter(TaskModel.title.ilike(f"%{_escape_like(search)}%", escape="\\"))
 
     total = query.count()
     items = query.order_by(TaskModel.created_at.desc()).offset(skip).limit(limit).all()
@@ -598,6 +709,7 @@ def run_integration_tests():
     res = client.get("/health")
     assert res.status_code == 200
     assert "X-Process-Time-Ms" in res.headers
+    assert "X-RateLimit-Remaining" in res.headers
     print(f"[OK] 1. Health Check operacional (Tempo: {res.headers['X-Process-Time-Ms']}ms)")
 
     # 2. Bloqueio de segurança
@@ -666,7 +778,29 @@ def run_integration_tests():
     assert client.get(task_path, headers=headers).json()["project_id"] == project_id
     assert client.patch(task_path, json={"project_id": None}, headers=headers).json()["project_id"] is None
     assert client.patch(task_path, json={"project_id": project_id}, headers=headers).status_code == 200
-    print("[OK] 6. Tarefa atualizada para 'concluida'.")
+    assert (
+        client.patch(task_path, json={"assignee": "  Maria  "}, headers=headers).json()["assignee"]
+        == "Maria"
+    )
+    assert (
+        client.patch(task_path, json={"assignee": "   "}, headers=headers).json()["assignee"]
+        is None
+    )
+    assert (
+        client.get("/api/v1/tasks", params={"search": "100%"}, headers=headers).json()["total"]
+        == 0
+    )
+    res_get_proj = client.get(f"/api/v1/projects/{project_id}", headers=headers)
+    assert res_get_proj.status_code == 200
+    assert res_get_proj.json()["task_count"] == 1
+    res_patch_proj = client.patch(
+        f"/api/v1/projects/{project_id}",
+        json={"description": "Escopo atualizado"},
+        headers=headers,
+    )
+    assert res_patch_proj.status_code == 200
+    assert res_patch_proj.json()["description"] == "Escopo atualizado"
+    print("[OK] 6. Tarefa e projeto atualizados e filtros validados.")
 
     # 7. Exclusão em cascata do Projeto
     res_del = client.delete(f"/api/v1/projects/{project_id}", headers=headers)
