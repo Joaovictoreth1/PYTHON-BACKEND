@@ -162,6 +162,18 @@ class ProjectCreate(BaseModel):
     description: Optional[str] = Field(None, max_length=1000, description="Descrição do escopo")
 
 
+class ProjectUpdate(BaseModel):
+    name: Optional[ProjectName] = None
+    description: Optional[str] = Field(None, max_length=1000)
+
+    @field_validator("name")
+    @classmethod
+    def reject_null_name(cls, value: Optional[str]) -> str:
+        if value is None:
+            raise ValueError("O nome do projeto não pode ser nulo.")
+        return value
+
+
 class ProjectResponse(BaseModel):
     id: int
     name: str
@@ -470,6 +482,75 @@ def list_projects(db: Session = Depends(get_db)):
         )
         for p, task_count in projects
     ]
+
+
+@app.get(
+    "/api/v1/projects/{project_id}",
+    response_model=ProjectResponse,
+    tags=["Projetos"],
+    dependencies=[Depends(verify_api_key)],
+)
+def get_project(project_id: int, db: Session = Depends(get_db)):
+    project = db.get(ProjectModel, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+    task_count = (
+        db.query(func.count(TaskModel.id))
+        .filter(TaskModel.project_id == project_id)
+        .scalar()
+        or 0
+    )
+    return ProjectResponse(
+        id=project.id,
+        name=project.name,
+        description=project.description,
+        created_at=project.created_at,
+        task_count=task_count,
+    )
+
+
+@app.patch(
+    "/api/v1/projects/{project_id}",
+    response_model=ProjectResponse,
+    tags=["Projetos"],
+    dependencies=[Depends(verify_api_key)],
+)
+def update_project(project_id: int, project_in: ProjectUpdate, db: Session = Depends(get_db)):
+    project = db.get(ProjectModel, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+
+    update_data = project_in.model_dump(exclude_unset=True)
+    if "name" in update_data and update_data["name"] != project.name:
+        existing = (
+            db.query(ProjectModel)
+            .filter(ProjectModel.name == update_data["name"], ProjectModel.id != project_id)
+            .first()
+        )
+        if existing:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Já existe um projeto chamado '{update_data['name']}'.",
+            )
+
+    for field, value in update_data.items():
+        setattr(project, field, value)
+
+    db.commit()
+    db.refresh(project)
+    task_count = (
+        db.query(func.count(TaskModel.id))
+        .filter(TaskModel.project_id == project_id)
+        .scalar()
+        or 0
+    )
+    return ProjectResponse(
+        id=project.id,
+        name=project.name,
+        description=project.description,
+        created_at=project.created_at,
+        task_count=task_count,
+    )
 
 
 @app.delete(
