@@ -146,6 +146,17 @@ def test_filtering_pagination_and_literal_search(client):
     assert client.get(TASKS, params={"limit": 101}).status_code == 422
 
 
+def test_assignee_filter_treats_percent_and_underscore_as_text(client):
+    literal = client.post(TASKS, json={"title": "Literal", "assignee": "Time %_A"})
+    similar = client.post(TASKS, json={"title": "Similar", "assignee": "Time XYZA"})
+    assert literal.status_code == similar.status_code == 201
+    response = client.get(TASKS, params={"assignee": "%_a"})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["total"] == 1
+    assert [task["id"] for task in payload["items"]] == [literal.json()["id"]]
+
+
 def test_due_dates_and_overdue_stats_use_utc(client):
     response = client.post(
         TASKS, json={"title": "Prazo vencido", "due_date": "2000-01-02T01:00:00+03:00"}
