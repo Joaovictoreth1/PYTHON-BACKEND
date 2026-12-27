@@ -57,6 +57,10 @@ antiga.
 
 ## Testes e lint
 
+Para executar somente os testes do limitador local, use
+`.venv/bin/python -m pytest -q -k 'rate_limit or sliding_limit or limiter_bucket'`.
+Esses testes não exigem uma chave de API real nem um banco de produção.
+
 Os testes usam bancos SQLite descartáveis e não precisam de um servidor nem de um `.env`. O GitHub Actions executa as mesmas verificações com Python 3.10 e 3.12.
 
 ```sh
