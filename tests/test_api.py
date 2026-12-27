@@ -203,6 +203,18 @@ def test_due_dates_and_overdue_stats_use_utc(client):
     assert client.get(STATS).json()["overdue_tasks"] == 0
 
 
+def test_stats_returns_zero_totals_for_an_empty_database(client):
+    response = client.get(STATS)
+    assert response.status_code == 200
+    assert response.json() == {
+        "total_projects": 0,
+        "total_tasks": 0,
+        "overdue_tasks": 0,
+        "by_status": {},
+        "by_priority": {},
+    }
+
+
 def test_cancelled_tasks_are_excluded_from_overdue_stats(client):
     response = client.post(
         TASKS,
