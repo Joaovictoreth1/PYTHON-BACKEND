@@ -157,6 +157,17 @@ def test_assignee_filter_treats_percent_and_underscore_as_text(client):
     assert [task["id"] for task in payload["items"]] == [literal.json()["id"]]
 
 
+def test_empty_page_still_reports_filtered_total(client):
+    client.post(TASKS, json={"title": "Urgente", "priority": "urgente"})
+    client.post(TASKS, json={"title": "Opcional", "priority": "baixa"})
+
+    response = client.get(TASKS, params={"priority": "urgente", "skip": 1, "limit": 1})
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+    assert response.json()["items"] == []
+
+
 def test_due_dates_and_overdue_stats_use_utc(client):
     response = client.post(
         TASKS, json={"title": "Prazo vencido", "due_date": "2000-01-02T01:00:00+03:00"}
