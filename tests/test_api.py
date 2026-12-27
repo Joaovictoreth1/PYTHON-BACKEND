@@ -70,6 +70,20 @@ def test_missing_key_blocks_startup_without_creating_db(settings, tmp_path, monk
     assert not (tmp_path / "taskflow.db").exists()
 
 
+def test_invalid_limits_are_rejected_before_database_creation(settings, tmp_path):
+    database = tmp_path / "taskflow.db"
+    for invalid in (
+        replace(settings, rate_limit_max_requests=0),
+        replace(settings, rate_limit_window_seconds=-1),
+    ):
+        with (
+            pytest.raises(ValueError, match="devem ser positivos"),
+            TestClient(create_app(invalid)),
+        ):
+            pytest.fail("Não deveria iniciar com limites inválidos.")
+        assert not database.exists()
+
+
 def test_project_lifecycle_and_cascade(client):
     result = client.post(PROJECTS, json={"name": "  Plataforma Core  ", "description": "Infra"})
     assert result.status_code == 201
