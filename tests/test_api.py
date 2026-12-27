@@ -189,6 +189,19 @@ def test_due_dates_and_overdue_stats_use_utc(client):
     assert client.get(STATS).json()["overdue_tasks"] == 0
 
 
+def test_cancelled_tasks_are_excluded_from_overdue_stats(client):
+    response = client.post(
+        TASKS,
+        json={"title": "Cancelada", "status": "cancelada", "due_date": "2000-01-01T00:00:00Z"},
+    )
+    assert response.status_code == 201
+
+    stats = client.get(STATS).json()
+    assert stats["total_tasks"] == 1
+    assert stats["by_status"] == {"cancelada": 1}
+    assert stats["overdue_tasks"] == 0
+
+
 def test_sqlite_enforces_foreign_keys_even_outside_routes(client):
     with client.app.state.session_factory() as session:
         assert session.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
