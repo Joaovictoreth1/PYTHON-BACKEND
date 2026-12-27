@@ -237,6 +237,15 @@ def test_rate_limiter_expires_ips_and_bounds_memory():
     assert limiter.retry_after("a", 12) is None
 
 
+def test_sliding_limit_expires_only_the_oldest_request_at_the_boundary():
+    limiter = RateLimiter(limit=2, window=10)
+    assert limiter.retry_after("client", 0) is None
+    assert limiter.retry_after("client", 4) is None
+    assert limiter.retry_after("client", 9.5) == 1
+    assert limiter.retry_after("client", 10) is None
+    assert limiter.retry_after("client", 10.5) == 4
+
+
 def test_cors_is_opt_in(settings):
     origin = "http://localhost:5173"
     preflight = {
