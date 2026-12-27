@@ -50,6 +50,11 @@ O limite é mantido em memória por processo. Respostas `429` incluem `Retry-Aft
 
 A listagem de tarefas aceita `skip`, `limit` (1 a 100), `status`, `priority`, `project_id`, `assignee` e `search` (título). A busca por título ou responsável trata `%` e `_` como texto literal. O prazo `due_date` aceita datas e horas no formato ISO 8601; horários sem fuso são interpretados como UTC.
 
+A resposta inclui `items`, `total`, `skip` e `limit`. O `total` conta todos
+os resultados que passam pelos filtros, mesmo quando a página pedida está
+vazia. Por padrão, a API retorna até 10 tarefas, da mais recente para a mais
+antiga.
+
 ## Testes e lint
 
 Os testes usam bancos SQLite descartáveis e não precisam de um servidor nem de um `.env`. O GitHub Actions executa as mesmas verificações com Python 3.10 e 3.12.
