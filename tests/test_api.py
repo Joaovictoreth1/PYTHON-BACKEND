@@ -272,6 +272,15 @@ def test_sliding_limit_expires_only_the_oldest_request_at_the_boundary():
     assert limiter.retry_after("client", 10.5) == 4
 
 
+def test_rejected_requests_do_not_extend_a_full_limiter_bucket():
+    limiter = RateLimiter(limit=1, window=10, max_clients=1)
+    assert limiter.retry_after("first", 0) is None
+    assert limiter.retry_after("first", 8) == 2
+    assert limiter.retry_after("new", 9) == 1
+    assert limiter.retry_after("new", 10) is None
+    assert list(limiter.clients) == ["new"]
+
+
 def test_cors_is_opt_in(settings):
     origin = "http://localhost:5173"
     preflight = {
